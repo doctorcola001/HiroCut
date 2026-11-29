@@ -55,13 +55,15 @@ class SourceProbe(private val context: Context) {
                 // after each requested In and the muxer will normalize the copied timestamps.
                 extractor.seekTo(0, MediaExtractor.SEEK_TO_NEXT_SYNC)
                 var previous = -1L
+                var buffer = ByteBuffer.allocate(512 * 1024)
                 while (extractor.sampleTime > previous && extractor.sampleTime >= 0) {
                     ensureActive()
                     val time = extractor.sampleTime
                     if (extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC == 0) throw ExportFailure(ExportProblem.FastUnavailable, "sync sample at $time is not flagged as sync")
                     val size = extractor.sampleSize
                     if (size <= 0 || size > 32 * 1024 * 1024) throw ExportFailure(ExportProblem.FastUnavailable, "invalid sync sample size=$size at $time")
-                    val buffer = ByteBuffer.allocate(size.toInt())
+                    if (size > buffer.capacity()) buffer = ByteBuffer.allocate(maxOf(size.toInt(), buffer.capacity() * 2).coerceAtMost(32 * 1024 * 1024))
+                    buffer.clear()
                     val bytesRead = extractor.readSampleData(buffer, 0)
                     keys.add(SyncPoint(time, bytesRead > 0 && containsIdr(buffer.array(), bytesRead)))
                     previous = time

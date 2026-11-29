@@ -2,7 +2,9 @@ package com.hirocut.app.media.export
 
 import android.content.Context
 import android.net.Uri
+import android.os.SystemClock
 import android.util.AtomicFile
+import android.util.Log
 import androidx.media3.common.util.UnstableApi
 import com.hirocut.app.domain.editor.EditProject
 import com.hirocut.app.domain.export.*
@@ -20,7 +22,8 @@ data class ExportUiState(val stage: ExportStage = ExportStage.Initializing, val 
     val problemDetail: String? = null,
     val savedUri: String? = null, val recovered: Boolean = false, val incompleteDestination: Boolean = false,
     val interruptedJob: Boolean = false,
-    val clipProgress: Map<String, Int> = emptyMap(), val completedClipIds: Set<String> = emptySet(), val merging: Boolean = false) {
+    val clipProgress: Map<String, Int> = emptyMap(), val completedClipIds: Set<String> = emptySet(), val merging: Boolean = false,
+    val timings: ExportTimings = ExportTimings()) {
     val locked get() = stage !in listOf(ExportStage.Idle, ExportStage.Initializing, ExportStage.Completed, ExportStage.Cancelled, ExportStage.Failed)
     val working get() = stage in listOf(ExportStage.Preparing, ExportStage.Rendering, ExportStage.Verifying, ExportStage.Saving, ExportStage.Cancelling)
 }
@@ -46,9 +49,13 @@ class ExportCoordinator(private val context: Context) {
         active = scope.launch {
             try {
                 startup.join()
+                val probeStart = SystemClock.elapsedRealtime()
                 val spec = SourceProbe(context).inspect(source, mode)
+                val probeMs = SystemClock.elapsedRealtime() - probeStart
                 val plan = ExportPlanner.build(source, project.copy(clips = project.clips.toList()), mode, spec)
-                mutableState.value = ExportUiState(stage = ExportStage.Review, plan = plan)
+                val timings = ExportTimings(probeMs = probeMs, syncPointCount = spec.syncPoints.size)
+                Log.i("HiroCutPerf", "stage=probe mode=${mode.name} clips=${plan.segments.size} syncPoints=${spec.syncPoints.size} probeMs=$probeMs")
+                mutableState.value = ExportUiState(stage = ExportStage.Review, plan = plan, timings = timings)
             } catch (cancel: CancellationException) { mutableState.value = ExportUiState(stage = ExportStage.Cancelled); throw cancel }
             catch (known: ExportFailure) { fail(known.problem, known.detail) }
             catch (_: Exception) { fail(ExportProblem.Processing, null) }
@@ -88,7 +95,9 @@ class ExportCoordinator(private val context: Context) {
                         }
                     })
                 writeJournal(jobDir, "ready", result)
-                mutableState.value = mutableState.value.copy(stage = ExportStage.Ready, result = result, progress = null)
+                val prev = mutableState.value.timings
+                val mergedTimings = result.timings.copy(probeMs = prev.probeMs, syncPointCount = prev.syncPointCount)
+                mutableState.value = mutableState.value.copy(stage = ExportStage.Ready, result = result, progress = null, timings = mergedTimings)
                 success = true
             } catch (cancel: CancellationException) { mutableState.value = ExportUiState(stage = ExportStage.Cancelled); throw cancel }
             catch (known: ExportFailure) { fail(known.problem, known.detail) }
@@ -115,12 +124,18 @@ class ExportCoordinator(private val context: Context) {
         active = scope.launch {
             var acceptedEmptyTarget = false
             try {
+                val bytes = result.file.length()
+                val saveStart = SystemClock.elapsedRealtime()
                 writer.copy(result.file, uri,
                     onAccepted = { acceptedEmptyTarget = true; writeJournal(dir, "saving", result) },
                     onProgress = { mutableState.value = mutableState.value.copy(progress = it) })
+                val saveMs = SystemClock.elapsedRealtime() - saveStart
+                val mbPerSec = if (saveMs > 0) (bytes / (1024.0 * 1024.0)) / (saveMs / 1000.0) else 0.0
+                Log.i("HiroCutPerf", "stage=save bytes=$bytes saveMs=$saveMs mbPerSec=${String.format(java.util.Locale.US, "%.1f", mbPerSec)}")
                 writeJournal(dir, "completed", result)
                 withContext(Dispatchers.IO) { result.file.delete() }
-                mutableState.value = mutableState.value.copy(stage = ExportStage.Completed, savedUri = uri.toString(), progress = null)
+                val updatedTimings = mutableState.value.timings.copy(saveMs = saveMs, outputBytes = bytes)
+                mutableState.value = mutableState.value.copy(stage = ExportStage.Completed, savedUri = uri.toString(), progress = null, timings = updatedTimings)
             } catch (cancel: CancellationException) {
                 val deleted = if (acceptedEmptyTarget) withContext(NonCancellable) { writer.deleteIncomplete(uri) } else false
                 withContext(NonCancellable) { writeJournal(dir, "ready", result) }

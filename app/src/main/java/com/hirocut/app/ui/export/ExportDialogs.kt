@@ -105,12 +105,40 @@ fun ExportDialogs(state: ExportUiState, model: EditorViewModel) {
                         TimelineTime.format(segment.inUs / 1000), TimelineTime.format(segment.outUs / 1000)),
                         style = MaterialTheme.typography.bodySmall)
                 }
+                state.timings.probeMs?.let { probeMs ->
+                    Text(stringResource(R.string.perf_probe, probeMs, state.timings.syncPointCount ?: 0),
+                        style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
             }
             if (state.stage in listOf(ExportStage.Ready, ExportStage.Completed)) state.result?.let { result ->
                 Text(stringResource(R.string.actual_duration, TimelineTime.format(result.durationMs)))
                 Text(stringResource(if (result.videoCopied) R.string.video_copied else R.string.video_encoded))
                 if (result.hasAudio) Text(stringResource(if (result.audioCopied) R.string.audio_copied else R.string.audio_encoded))
                 else Text(stringResource(R.string.export_no_audio))
+                val t = state.timings
+                t.probeMs?.let { probeMs ->
+                    Text(stringResource(R.string.perf_probe, probeMs, t.syncPointCount ?: 0),
+                        style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                if (t.concatMs != null && t.transformerMs != null && t.verifyMs != null) {
+                    Text(stringResource(R.string.perf_render_smart, t.transformerMs, t.smartSubVerifyMs ?: 0L, t.concatMs, t.verifyMs),
+                        style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                } else if (t.transformerMs != null && t.verifyMs != null) {
+                    Text(stringResource(R.string.perf_render_single, t.transformerMs, t.verifyMs),
+                        style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (t.fastReadMs != null && t.fastWriteMs != null && t.fastStopMs != null) {
+                        Text(stringResource(R.string.perf_render_fast_detail, t.fastReadMs, t.fastWriteMs, t.fastStopMs),
+                            style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                if (state.stage == ExportStage.Completed && t.saveMs != null) {
+                    val mb = (t.outputBytes ?: 0L) / (1024.0 * 1024.0)
+                    val speed = if (t.saveMs > 0) mb / (t.saveMs / 1000.0) else 0.0
+                    Text(stringResource(R.string.perf_save, t.saveMs,
+                        String.format(java.util.Locale.US, "%.1f", mb),
+                        String.format(java.util.Locale.US, "%.1f", speed)),
+                        style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
             }
             if (state.recovered && state.stage == ExportStage.Ready) Text(stringResource(R.string.recovered_output), style = MaterialTheme.typography.bodySmall)
             if (state.incompleteDestination) Text(stringResource(R.string.incomplete_destination), color = MaterialTheme.colorScheme.error)

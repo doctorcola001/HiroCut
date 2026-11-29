@@ -172,4 +172,9 @@
     <string name="smart_description">Smart render: copy IDR-safe segments and encode only segments whose boundaries cannot be copied.</string>
     <string name="review_smart">Smart render · mixed copy and boundary encoding</string>
     <string name="try_smart">Use smart render</string>
+    <string name="perf_probe">Probe: %1$d ms (%2$d keyframes)</string>
+    <string name="perf_render_single">Process: %1$d ms · Verify: %2$d ms</string>
+    <string name="perf_render_fast_detail">Read: %1$d ms · Write: %2$d ms · Stop: %3$d ms</string>
+    <string name="perf_render_smart">Segments: %1$d ms (sub-verify %2$d ms) · Merge: %3$d ms · Verify: %4$d ms</string>
+    <string name="perf_save">Save: %1$d ms (%2$s MB · %3$s MB/s)</string>
 </resources>

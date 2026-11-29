@@ -171,4 +171,9 @@
     <string name="smart_description">智能拼接：直接复制可安全流复制的片段，只对边界无法复制的片段重新编码。</string>
     <string name="review_smart">智能拼接 · 混合复制与边界重编码</string>
     <string name="try_smart">改用智能拼接</string>
+    <string name="perf_probe">检查耗时：%1$d ms（扫描 %2$d 个关键帧）</string>
+    <string name="perf_render_single">处理：%1$d ms · 校验：%2$d ms</string>
+    <string name="perf_render_fast_detail">读取：%1$d ms · 写入：%2$d ms · 封尾：%3$d ms</string>
+    <string name="perf_render_smart">分段：%1$d ms（中间校验 %2$d ms）· 合并：%3$d ms · 校验：%4$d ms</string>
+    <string name="perf_save">保存：%1$d ms（%2$s MB · %3$s MB/s）</string>
 </resources>

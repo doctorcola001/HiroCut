@@ -2,7 +2,7 @@
 
 [简体中文](README.md) | **English**
 
-An offline Android video trimmer and sequential joiner, currently **v0.2.2**. Built with Kotlin, Jetpack Compose, and AndroidX Media3. Requires Android 10 or later.
+An offline Android video trimmer and sequential joiner, currently **v0.3.0**. Built with Kotlin, Jetpack Compose, and AndroidX Media3. Requires Android 10 or later.
 
 Select multiple ranges from one video, arrange them in a list, and export a single MP4. Every track uses the complete source timeline; repeated, overlapping, and reverse-order ranges are supported.
 
@@ -22,7 +22,7 @@ Select multiple ranges from one video, arrange them in a list, and export a sing
 
 ## Download
 
-The v0.2.2 preview APK is built locally and includes source-video technical details, startup restore choice, per-track colors, and a compatible export fallback. The current APK uses a debug signing key; long-term production signing is not configured yet.
+The v0.3.0 preview APK is built locally and introduces an in-process dual-thread MP4 stream-copy engine (~12× faster multi-clip stream copy on real devices), per-stage export timing stats, source-video technical details, startup restore choice, per-track colors, and Smart render mode. The current APK uses a debug signing key; long-term production signing is not configured yet.
 
 ## Usage
 

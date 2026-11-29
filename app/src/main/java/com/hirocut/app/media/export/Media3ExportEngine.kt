@@ -8,6 +8,8 @@ import android.media.MediaMuxer
 import android.media.MediaCodec
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.util.UnstableApi
@@ -18,8 +20,23 @@ import java.io.File
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
+data class ExportTimings(
+    val probeMs: Long? = null,
+    val syncPointCount: Int? = null,
+    val transformerMs: Long? = null,
+    val fastReadMs: Long? = null,
+    val fastWriteMs: Long? = null,
+    val fastStopMs: Long? = null,
+    val smartSubVerifyMs: Long? = null,
+    val concatMs: Long? = null,
+    val verifyMs: Long? = null,
+    val saveMs: Long? = null,
+    val outputBytes: Long? = null,
+)
+
 data class RenderedVideo(val file: File, val durationMs: Long, val width: Int, val height: Int,
-    val videoCopied: Boolean, val audioCopied: Boolean, val mode: ExportMode, val hasAudio: Boolean = false)
+    val videoCopied: Boolean, val audioCopied: Boolean, val mode: ExportMode, val hasAudio: Boolean = false,
+    val timings: ExportTimings = ExportTimings())
 
 @UnstableApi
 // Opt in only to explicitly disable both experimental trim paths; neither is enabled.
@@ -27,9 +44,45 @@ data class RenderedVideo(val file: File, val durationMs: Long, val width: Int, v
 class Media3ExportEngine(private val context: Context) {
     suspend fun render(plan: ExportPlan, output: File, onProgress: (Int?) -> Unit, onVerifying: () -> Unit = {}, onClipProgress: (String, Int, Boolean) -> Unit = { _, _, _ -> }): RenderedVideo = coroutineScope {
         check(Looper.myLooper() == Looper.getMainLooper())
+        if (plan.mode == ExportMode.Fast) {
+            return@coroutineScope renderFastNative(plan, output, onProgress, onVerifying, onClipProgress)
+        }
         if (plan.mode == ExportMode.Smart || plan.mode == ExportMode.Hybrid) {
             return@coroutineScope renderSmart(plan, output, onProgress, onVerifying, onClipProgress)
         }
+        renderSingle(plan, output, onProgress, onVerifying, onClipProgress, logPerf = true, skipVerify = false)
+    }
+
+    private suspend fun renderFastNative(
+        plan: ExportPlan,
+        output: File,
+        onProgress: (Int?) -> Unit,
+        onVerifying: () -> Unit,
+        onClipProgress: (String, Int, Boolean) -> Unit,
+    ): RenderedVideo {
+        val stats = FastStreamCopyEngine(context).copy(plan, output, onProgress, onClipProgress)
+        onVerifying()
+        val verifyStart = SystemClock.elapsedRealtime()
+        val audioCopied = plan.spec.audioMime != null
+        val verified = verify(plan, output, videoCopied = true, audioCopied = audioCopied)
+        val verifyMs = SystemClock.elapsedRealtime() - verifyStart
+        val bytes = output.length()
+        val timings = ExportTimings(
+            transformerMs = stats.totalMs,
+            fastReadMs = stats.readMs,
+            fastWriteMs = stats.writeMs,
+            fastStopMs = stats.stopMs,
+            verifyMs = verifyMs,
+            outputBytes = bytes,
+        )
+        Log.i("HiroCutPerf", "stage=render engine=nativeFast buffered=${stats.bufferedSource} mode=${plan.mode.name} clips=${plan.segments.size} copiedV=true copiedA=$audioCopied copyMs=${stats.totalMs} readMs=${stats.readMs} writeMs=${stats.writeMs} stopMs=${stats.stopMs} verifyMs=$verifyMs totalMs=${stats.totalMs + verifyMs} bytes=$bytes")
+        return verified.copy(timings = timings)
+    }
+
+    private suspend fun renderSingle(plan: ExportPlan, output: File, onProgress: (Int?) -> Unit,
+        onVerifying: () -> Unit, onClipProgress: (String, Int, Boolean) -> Unit, logPerf: Boolean, skipVerify: Boolean): RenderedVideo = coroutineScope {
+        check(Looper.myLooper() == Looper.getMainLooper())
+        val totalStart = SystemClock.elapsedRealtime()
         val items = plan.segments.map { segment ->
             val clipping = MediaItem.ClippingConfiguration.Builder().setStartPositionUs(segment.inUs)
                 .setEndPositionUs(segment.outUs).setStartsAtKeyFrame(plan.mode == ExportMode.Fast).build()
@@ -92,11 +145,33 @@ class Media3ExportEngine(private val context: Context) {
             }
             val videoCopied = result.videoConversionProcess == ExportResult.CONVERSION_PROCESS_TRANSMUXED
             val audioCopied = result.audioConversionProcess == ExportResult.CONVERSION_PROCESS_TRANSMUXED
+            val transformerMs = SystemClock.elapsedRealtime() - totalStart
             if (plan.mode == ExportMode.Fast && (!videoCopied || (plan.spec.audioMime != null && !audioCopied))) {
                 throw ExportFailure(ExportProblem.NotStreamCopy)
             }
+            if (skipVerify) {
+                return@coroutineScope RenderedVideo(
+                    file = output,
+                    durationMs = plan.durationUs / 1000L,
+                    width = plan.spec.width,
+                    height = plan.spec.height,
+                    videoCopied = videoCopied,
+                    audioCopied = audioCopied,
+                    mode = plan.mode,
+                    hasAudio = plan.spec.audioMime != null,
+                    timings = ExportTimings(transformerMs = transformerMs, verifyMs = 0L, outputBytes = output.length()),
+                )
+            }
             onVerifying()
-            verify(plan, output, videoCopied, audioCopied)
+            val verifyStart = SystemClock.elapsedRealtime()
+            val verified = verify(plan, output, videoCopied, audioCopied)
+            val verifyMs = SystemClock.elapsedRealtime() - verifyStart
+            val bytes = output.length()
+            val timings = ExportTimings(transformerMs = transformerMs, verifyMs = verifyMs, outputBytes = bytes)
+            if (logPerf) {
+                Log.i("HiroCutPerf", "stage=render engine=media3 mode=${plan.mode.name} clips=${plan.segments.size} copiedV=$videoCopied copiedA=$audioCopied transformerMs=$transformerMs verifyMs=$verifyMs totalMs=${transformerMs + verifyMs} bytes=$bytes")
+            }
+            verified.copy(timings = timings)
         } finally { tracker.close(); poll.cancel(); transformer?.cancel() }
     }
 
@@ -107,21 +182,46 @@ class Media3ExportEngine(private val context: Context) {
      */
     private suspend fun renderSmart(plan: ExportPlan, output: File, onProgress: (Int?) -> Unit,
         onVerifying: () -> Unit, onClipProgress: (String, Int, Boolean) -> Unit): RenderedVideo = coroutineScope {
+        if (plan.segments.all { it.smartCopy }) {
+            return@coroutineScope renderFastNative(plan, output, onProgress, onVerifying, onClipProgress)
+        }
         val tempFiles = mutableListOf<File>()
         try {
+            var segmentsTransformerMs = 0L
             plan.segments.forEachIndexed { index, segment ->
                 val temp = File(output.parentFile, "smart-${index}-${segment.id}.mp4")
                 tempFiles += temp
                 val mode = if (segment.smartCopy) ExportMode.Fast else ExportMode.Precise
                 val subPlan = plan.copy(mode = mode, segments = listOf(segment.copy(smartCopy = false)))
-                render(subPlan, temp, { progress ->
-                    onProgress(progress?.let { ((index * 100) + it) / plan.segments.size })
-                }, onVerifying = {}, onClipProgress = onClipProgress)
+                if (segment.smartCopy) {
+                    segmentsTransformerMs += FastStreamCopyEngine(context).copy(subPlan, temp, { progress ->
+                        onProgress(progress?.let { ((index * 100) + it) / plan.segments.size })
+                    }, onClipProgress).totalMs
+                } else {
+                    val subResult = renderSingle(subPlan, temp, { progress ->
+                        onProgress(progress?.let { ((index * 100) + it) / plan.segments.size })
+                    }, onVerifying = {}, onClipProgress = onClipProgress, logPerf = false, skipVerify = true)
+                    segmentsTransformerMs += subResult.timings.transformerMs ?: 0L
+                }
             }
+            val concatStart = SystemClock.elapsedRealtime()
             concatSmartSegments(plan, tempFiles, output)
+            val concatMs = SystemClock.elapsedRealtime() - concatStart
             onProgress(100)
             onVerifying()
-            verify(plan, output, plan.segments.all { it.smartCopy }, plan.segments.all { it.smartCopy })
+            val verifyStart = SystemClock.elapsedRealtime()
+            val verified = verify(plan, output, plan.segments.all { it.smartCopy }, plan.segments.all { it.smartCopy })
+            val verifyMs = SystemClock.elapsedRealtime() - verifyStart
+            val bytes = output.length()
+            val timings = ExportTimings(
+                transformerMs = segmentsTransformerMs,
+                smartSubVerifyMs = 0L,
+                concatMs = concatMs,
+                verifyMs = verifyMs,
+                outputBytes = bytes,
+            )
+            Log.i("HiroCutPerf", "stage=render engine=smartMixed mode=${plan.mode.name} clips=${plan.segments.size} smartCopyCount=${plan.segments.count { it.smartCopy }} segmentsMs=$segmentsTransformerMs subVerifyMs=0 concatMs=$concatMs verifyMs=$verifyMs totalMs=${segmentsTransformerMs + concatMs + verifyMs} bytes=$bytes")
+            verified.copy(timings = timings)
         } finally {
             tempFiles.forEach { it.delete() }
         }
@@ -163,20 +263,21 @@ class Media3ExportEngine(private val context: Context) {
     private fun copyTrack(muxer: MediaMuxer, extractor: MediaExtractor, sourceTrack: Int, targetTrack: Int, offsetUs: Long) {
         extractor.selectTrack(sourceTrack)
         var firstPts = C.TIME_UNSET
-        var buffer = java.nio.ByteBuffer.allocate(1024 * 1024)
+        var buffer = java.nio.ByteBuffer.allocateDirect(1024 * 1024)
+        val info = MediaCodec.BufferInfo()
         while (extractor.sampleTime >= 0) {
             val size = extractor.sampleSize
-            if (size > buffer.capacity()) buffer = java.nio.ByteBuffer.allocate(size.toInt().coerceAtMost(32 * 1024 * 1024))
+            if (size > buffer.capacity()) buffer = java.nio.ByteBuffer.allocateDirect(size.toInt().coerceAtMost(32 * 1024 * 1024))
             buffer.clear()
             val read = extractor.readSampleData(buffer, 0)
             if (read <= 0) break
             if (firstPts == C.TIME_UNSET) firstPts = extractor.sampleTime
-            val info = MediaCodec.BufferInfo().apply {
-                offset = 0
-                this.size = read
-                presentationTimeUs = offsetUs + (extractor.sampleTime - firstPts).coerceAtLeast(0)
-                flags = if (extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-            }
+            info.set(
+                0,
+                read,
+                offsetUs + (extractor.sampleTime - firstPts).coerceAtLeast(0),
+                if (extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0,
+            )
             // MediaMuxer reads from the buffer's current position to limit.
             buffer.position(0)
             buffer.limit(read)
